@@ -3,6 +3,12 @@ import pool from "../db/pool.js";
 
 const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
+// Canonical phone format: digits only, country code included, no leading +
+// e.g. "+91 73824 18687" → "917382418687"
+function normalizePhone(phone: string): string {
+  return phone.replace(/\D/g, "");
+}
+
 function buildSystemPrompt(phone: string): string {
   return `You are Samadhan AI, a helpful assistant for citizens to register and track civic complaints.
 
@@ -82,20 +88,37 @@ async function createComplaint(
   input: { category: string; location: string; description: string; duration?: string; priority?: string }
 ): Promise<string> {
   const { category, location, description, duration = null, priority = "medium" } = input;
+  const normalizedPhone = normalizePhone(phone);
 
-  const result = await pool.query(
-    `INSERT INTO complaints (reference_id, workspace_id, phone, category, location, description, duration, priority)
-     VALUES ('TEMP', $1, $2, $3, $4, $5, $6, $7)
-     RETURNING id`,
-    [workspaceId, phone, category, location, description, duration, priority]
-  );
+  // Allocate a per-workspace sequential reference ID inside a transaction.
+  // Locking the workspace row serializes concurrent inserts so two complaints
+  // in the same workspace never get the same number.
+  const conn = await pool.connect();
+  try {
+    await conn.query("BEGIN");
+    await conn.query("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE", [workspaceId]);
 
-  const id: number = result.rows[0].id;
-  const referenceId = `SA-${id}`;
+    const countResult = await conn.query(
+      "SELECT COUNT(*) AS n FROM complaints WHERE workspace_id = $1",
+      [workspaceId]
+    );
+    const seq = parseInt(countResult.rows[0].n as string, 10) + 1;
+    const referenceId = `SA-${seq}`;
 
-  await pool.query(`UPDATE complaints SET reference_id = $1 WHERE id = $2`, [referenceId, id]);
+    await conn.query(
+      `INSERT INTO complaints (reference_id, workspace_id, phone, category, location, description, duration, priority)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [referenceId, workspaceId, normalizedPhone, category, location, description, duration, priority]
+    );
 
-  return JSON.stringify({ success: true, reference_id: referenceId, status: "open" });
+    await conn.query("COMMIT");
+    return JSON.stringify({ success: true, reference_id: referenceId, status: "open" });
+  } catch (err) {
+    await conn.query("ROLLBACK");
+    throw err;
+  } finally {
+    conn.release();
+  }
 }
 
 async function getComplaintStatus(referenceId: string): Promise<string> {
@@ -112,10 +135,11 @@ async function getComplaintStatus(referenceId: string): Promise<string> {
 }
 
 async function listMyComplaints(phone: string): Promise<string> {
+  const normalizedPhone = normalizePhone(phone);
   const result = await pool.query(
     `SELECT reference_id, category, location, status, created_at
      FROM complaints WHERE phone = $1 ORDER BY created_at DESC LIMIT 10`,
-    [phone]
+    [normalizedPhone]
   );
 
   if (result.rows.length === 0) {
@@ -131,9 +155,9 @@ async function executeTool(
   phone: string,
   workspaceId: number
 ): Promise<string> {
-  if (name === "create_complaint")   return createComplaint(phone, workspaceId, args as Parameters<typeof createComplaint>[2]);
+  if (name === "create_complaint")    return createComplaint(phone, workspaceId, args as Parameters<typeof createComplaint>[2]);
   if (name === "get_complaint_status") return getComplaintStatus(args.reference_id as string);
-  if (name === "list_my_complaints") return listMyComplaints(args.phone as string);
+  if (name === "list_my_complaints")  return listMyComplaints(args.phone as string);
   return JSON.stringify({ error: `Unknown tool: ${name}` });
 }
 
@@ -168,9 +192,11 @@ async function saveMessage(
 // --- Main chat function ---
 
 export async function chat(phone: string, message: string, workspaceId: number): Promise<string> {
-  await saveMessage(phone, workspaceId, "in", message);
+  const normalizedPhone = normalizePhone(phone);
 
-  const history = await loadHistory(phone, workspaceId);
+  await saveMessage(normalizedPhone, workspaceId, "in", message);
+
+  const history = await loadHistory(normalizedPhone, workspaceId);
 
   // history already includes the just-saved message; if last entry isn't user, append it
   const messages: OpenAI.Chat.ChatCompletionMessageParam[] =
@@ -183,7 +209,7 @@ export async function chat(phone: string, message: string, workspaceId: number):
     const response = await client.chat.completions.create({
       model: "gpt-4o-mini",
       tools,
-      messages: [{ role: "system", content: buildSystemPrompt(phone) }, ...messages],
+      messages: [{ role: "system", content: buildSystemPrompt(normalizedPhone) }, ...messages],
     });
 
     const choice = response.choices[0];
@@ -191,7 +217,7 @@ export async function chat(phone: string, message: string, workspaceId: number):
 
     if (choice.finish_reason !== "tool_calls" || !assistantMessage.tool_calls?.length) {
       const reply = assistantMessage.content ?? "I'm sorry, I couldn't process that.";
-      await saveMessage(phone, workspaceId, "out", reply);
+      await saveMessage(normalizedPhone, workspaceId, "out", reply);
       return reply;
     }
 
@@ -202,7 +228,7 @@ export async function chat(phone: string, message: string, workspaceId: number):
     for (const toolCall of assistantMessage.tool_calls) {
       if (toolCall.type !== "function") continue;
       const args = JSON.parse(toolCall.function.arguments) as Record<string, unknown>;
-      const result = await executeTool(toolCall.function.name, args, phone, workspaceId);
+      const result = await executeTool(toolCall.function.name, args, normalizedPhone, workspaceId);
       messages.push({
         role: "tool",
         tool_call_id: toolCall.id,

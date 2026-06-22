@@ -29,22 +29,50 @@ router.post("/", async (req: Request, res: Response) => {
     const body = req.body as WhatsAppPayload;
     const entry = body.entry?.[0];
     const change = entry?.changes?.[0];
-    const message = change?.value?.messages?.[0];
+    const value = change?.value;
 
-    if (!message || message.type !== "text") return;
+    // Delivery/read receipts: no messages array, just statuses — nothing to do
+    if (!value?.messages?.length) {
+      if (value?.statuses?.length) {
+        console.log(`[WA STATUS] delivery/read receipt received`);
+      }
+      return;
+    }
 
-    const from = message.from;           // citizen's phone e.g. "917382418687"
+    // Duplicate delivery note: Meta may retry a webhook if it doesn't get 200 quickly.
+    // We ack before processing so retries are unlikely. Deduplication on message.id
+    // would require a persistent seen-set (Redis or DB table) — noted as future work.
+
+    const message = value.messages[0];
+    const from = message.from;
+
+    // Non-text messages (image/voice/sticker/location) — politely decline
+    if (message.type !== "text") {
+      console.log(`[WA IN] ${from}: non-text message type="${message.type}"`);
+      await sendWhatsAppMessage(
+        from,
+        "I can only read text messages right now — please type your complaint."
+      );
+      return;
+    }
+
     const text = message.text?.body ?? "";
-
     console.log(`[WA IN] ${from}: ${text}`);
 
-    const reply = await chat(from, text, 1);
-
-    console.log(`[WA OUT] ${from}: ${reply}`);
-
-    await sendWhatsAppMessage(from, reply);
+    // Inner try/catch: chat() failure must not die silently — citizen gets a fallback reply
+    try {
+      const reply = await chat(from, text, 1);
+      console.log(`[WA OUT] ${from}: ${reply}`);
+      await sendWhatsAppMessage(from, reply);
+    } catch (err) {
+      console.error("[WA] chat() failed:", err);
+      await sendWhatsAppMessage(
+        from,
+        "Something went wrong on our side — please try again in a moment."
+      );
+    }
   } catch (err) {
-    console.error("WhatsApp handler error:", err);
+    console.error("[WA] handler error:", err);
   }
 });
 
@@ -58,6 +86,7 @@ interface WhatsAppPayload {
           type: string;
           text?: { body: string };
         }>;
+        statuses?: Array<{ id: string; status: string }>;
       };
     }>;
   }>;

@@ -19,6 +19,14 @@ export async function sendWhatsAppMessage(to: string, text: string): Promise<voi
 
   if (!res.ok) {
     const err = await res.text();
-    throw new Error(`WhatsApp send failed: ${err}`);
+    if (res.status === 401) {
+      console.error(
+        "[WA] 401 Unauthorized — WhatsApp token expired or invalid. " +
+        "Generate a permanent System User token: Meta Business Settings → " +
+        "System Users → Add → Generate Token → select whatsapp_business_messaging " +
+        "and whatsapp_business_management permissions. Replace WHATSAPP_TOKEN in .env."
+      );
+    }
+    throw new Error(`WhatsApp send failed (${res.status}): ${err}`);
   }
 }
