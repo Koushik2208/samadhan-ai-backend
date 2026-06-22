@@ -3,3 +3,9 @@ dist/
 .env
 *.log
 *.err
+
+# Internal project docs
+CLAUDE.md
+roadmap.md
+learning.md
+project_state.md
