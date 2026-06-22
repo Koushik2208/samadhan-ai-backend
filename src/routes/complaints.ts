@@ -1,6 +1,7 @@
 import { Router } from "express";
 import type { Request, Response } from "express";
 import pool from "../db/pool.js";
+import { sendWhatsAppMessage } from "../services/whatsapp.js";
 
 const router = Router();
 
@@ -8,6 +9,28 @@ const VALID_STATUSES = [
   "open", "assigned", "in_progress", "pending_info",
   "resolved", "closed", "rejected",
 ];
+
+const STATUS_LABELS: Record<string, string> = {
+  open:         "Open",
+  assigned:     "Assigned to a team",
+  in_progress:  "In progress",
+  pending_info: "Pending your response",
+  resolved:     "Resolved",
+  closed:       "Closed",
+  rejected:     "Rejected",
+};
+
+function buildNotification(referenceId: string, category: string, status: string, note?: string): string {
+  const label = STATUS_LABELS[status] ?? status;
+  const lines = [
+    `Update on your complaint ${referenceId} (${category}):`,
+    ``,
+    `Status: ${label}`,
+  ];
+  if (note) lines.push(`Note: ${note}`);
+  lines.push(``, `Reply anytime to check status or file a new complaint.`);
+  return lines.join("\n");
+}
 
 // Map a DB complaints row to the camelCase shape the frontend expects
 function mapComplaint(row: Record<string, unknown>) {
@@ -162,7 +185,8 @@ router.patch("/:referenceId", async (req: Request, res: Response) => {
     }
 
     const existing = await pool.query(
-      `SELECT id, status FROM complaints WHERE reference_id = $1 AND workspace_id = $2`,
+      `SELECT id, status, phone, category, reference_id
+       FROM complaints WHERE reference_id = $1 AND workspace_id = $2`,
       [referenceId, workspaceId]
     );
 
@@ -171,7 +195,8 @@ router.patch("/:referenceId", async (req: Request, res: Response) => {
       return;
     }
 
-    const { id, status: fromStatus } = existing.rows[0] as { id: number; status: string };
+    const { id, status: fromStatus, phone, category, reference_id: refId } =
+      existing.rows[0] as { id: number; status: string; phone: string; category: string; reference_id: string };
 
     await pool.query(
       `UPDATE complaints SET status = $1, updated_at = NOW() WHERE id = $2`,
@@ -192,7 +217,19 @@ router.patch("/:referenceId", async (req: Request, res: Response) => {
       [id]
     );
 
-    res.json(await loadDetail(updated.rows[0], workspaceId));
+    const detail = await loadDetail(updated.rows[0], workspaceId);
+    res.json(detail);
+
+    // Notify citizen on WhatsApp — fire and forget.
+    // Fails silently if the 24h messaging window has expired (needs a template for that).
+    console.log(`[Notify] Attempting WhatsApp notify → phone=${phone} ref=${refId} status=${status}`);
+    sendWhatsAppMessage(phone, buildNotification(refId, category, status, note))
+      .then(() => {
+        console.log(`[Notify] WhatsApp sent OK → ${phone}`);
+      })
+      .catch((err: unknown) => {
+        console.error(`[Notify] WhatsApp send to ${phone} failed:`, err);
+      });
   } catch (err) {
     console.error("PATCH /complaints/:referenceId error:", err);
     res.status(500).json({ error: "Failed to update complaint" });
