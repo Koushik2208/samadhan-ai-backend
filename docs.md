@@ -63,13 +63,14 @@ samadhan-ai/
 │   │   └── chat.ts           # AI brain — OpenAI client, tools, agentic loop
 │   ├── db/
 │   │   ├── pool.ts           # Postgres connection pool (Neon SSL)
-│   │   ├── migrate.ts        # Runs schema.sql against Neon
+│   │   ├── migrate.ts        # Runs schema.sql against Neon (idempotent)
 │   │   └── seed.ts           # Seeds default workspace (id=1)
 │   ├── middleware/
 │   │   └── apiKey.ts         # requireApiKey — protects admin routes
 │   ├── routes/
 │   │   ├── workspaces.ts     # POST /workspaces — create workspace + API key
-│   │   └── whatsapp.ts       # GET+POST /api/whatsapp — Meta webhook
+│   │   ├── whatsapp.ts       # GET+POST /api/whatsapp — Meta webhook
+│   │   └── complaints.ts     # GET/PATCH /api/admin/complaints — admin API
 │   ├── services/
 │   │   └── whatsapp.ts       # sendWhatsAppMessage() — calls Meta Cloud API
 │   └── types/
@@ -155,6 +156,31 @@ Meta calls this every time a citizen texts. We:
 **`sendWhatsAppMessage(to, text)`**
 Calls `https://graph.facebook.com/v25.0/{PHONE_ID}/messages` with the reply text.
 Uses `fetch()` — no extra library needed. Throws if Meta returns an error.
+
+---
+
+### `src/routes/complaints.ts` — Admin Complaint API
+
+Three routes, all under `requireApiKey`:
+
+**`GET /api/admin/complaints`** — list with optional filters (`status`, `category`, `q` for search).
+
+**`GET /api/admin/complaints/:referenceId`** — full detail for one complaint: the complaint
+record, the citizen's full message history, and the status-change event log.
+
+**`PATCH /api/admin/complaints/:referenceId`** — update status (and optional note). Flow:
+1. Validates status against the enum
+2. Updates `complaints` table + inserts a `complaint_events` row
+3. Returns full `ComplaintDetailResponse` (admin UI updates immediately)
+4. Fires `sendWhatsAppMessage()` as a detached promise — citizen gets notified,
+   failure never blocks the admin response
+
+**Notification log pattern:**
+```
+[Notify] Attempting WhatsApp notify → phone=91xxx ref=SA-3 status=in_progress
+[Notify] WhatsApp sent OK → 91xxx
+[WA STATUS] delivery/read receipt received   ← appears 3× (sent + delivered + read)
+```
 
 ---
 
@@ -335,7 +361,7 @@ takes ~30s. Warm it up before a demo by opening the dashboard first.
 | Backend API | `https://samadhan-ai-ftc7.onrender.com` |
 | Custom domain | `https://samadhan.kreatenvibe.com` |
 | WhatsApp webhook | `https://samadhan.kreatenvibe.com/api/whatsapp` |
-| Admin dashboard | Coming in Phase 8 |
+| Admin dashboard | Deployed on Vercel (separate repo) |
 
 ---
 
@@ -374,3 +400,5 @@ and is not implemented in this MVP — noted as future work.
 | Cold start on Render free tier (~30s delay) | Server sleeps after 15 min inactivity | Open `/health` in a browser 30s before your demo to warm it up |
 | `POST /api/chat` returns 404 in production | `DEV_ENDPOINTS_ENABLED` not set to `"true"` | This is correct — the endpoint is intentionally disabled in prod. Use the WhatsApp webhook. |
 | `SA-1` issued twice in same workspace | Race condition in reference ID allocation (old code) | Fixed: workspace row is locked with `FOR UPDATE` inside a transaction |
+| Status change notification not received, no `[Notify]` log at all | No success log — notification fired and succeeded silently | Check for `[Notify] WhatsApp sent OK` (success) or `[Notify] ... failed` (error). Absence of `[Notify]` with a 200 PATCH response means notification code wasn't reached — check Render has latest deploy |
+| Status change notification not received, `[Notify] Attempting` logged but no `[Notify] sent OK` | WhatsApp API rejected the message | Check the error: 401 = token expired; `#131047` = 24h window closed (citizen must text first); `#131030` = phone not in test recipient list |
